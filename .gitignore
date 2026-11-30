@@ -1,0 +1,19 @@
+# 构建产物
+/build
+/build-manual
+/target
+.idea
+
+# 运行期状态（WAL / 审计流水 / PID / 基准输出）
+data/**/*.log
+data/**/*.wal
+data/**/*.jsonl
+*.pid
+gt-auto-report.json
+.benchtmp
+
+# 工具链与归档（本仓库只随包附带已编译的 gt-auto.exe）
+tools/*.zip
+tools/gt-auto-extract
+tools/go
+tools/rust
