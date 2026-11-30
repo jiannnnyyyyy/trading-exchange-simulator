@@ -83,13 +83,10 @@ try {
     & $exePath --config $wrongConfigTypePath *> (Join-Path $tempRoot 'wrong-config-type.log')
     if ($LASTEXITCODE -eq 0) { throw 'TOML field with the wrong type was accepted' }
 
-    # gt-auto 直接使用仓库内已编译的可执行文件；仅当它缺失且本地有 Go 工具链时才现场构建
+    # gt-auto 是第三方测试客户端，仓库只随包附带预编译二进制（说明见 tools/gt-auto/README.md）
     $gtAutoExe = Join-Path $projectRoot 'tools/gt-auto/bin/gt-auto.exe'
     if (-not (Test-Path -LiteralPath $gtAutoExe)) {
-        if (-not (Test-Path -LiteralPath (Join-Path $projectRoot 'tools/go/bin/go.exe'))) {
-            throw "缺少 $gtAutoExe；如需重建请先把 Go 工具链放到 tools/go（见 tools/build-gt-auto.ps1）"
-        }
-        & (Join-Path $projectRoot 'tools/build-gt-auto.ps1')
+        throw "缺少 $gtAutoExe。请从 https://github.com/xinchentechnote/gt-auto 构建（go build ./cmd/gt-auto）后放到该路径，或把 gt-auto 加入 PATH。"
     }
 
     $process = Start-Process -FilePath $exePath -ArgumentList @('--config', $configPath) `

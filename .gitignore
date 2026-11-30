@@ -12,8 +12,9 @@ data/**/*.jsonl
 gt-auto-report.json
 .benchtmp
 
-# 工具链与归档（本仓库只随包附带已编译的 gt-auto.exe）
+# 工具链与归档（git 仓库不含第三方二进制与工具链，gt-auto.exe 仅本地随包附带）
 tools/*.zip
 tools/gt-auto-extract
+tools/gt-auto/bin
 tools/go
 tools/rust
