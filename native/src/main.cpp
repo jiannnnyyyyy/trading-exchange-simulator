@@ -1,12 +1,16 @@
 #include "sim/base_info.hpp"
+#include "sim/core_await.hpp"
 #include "sim/errors.hpp"
 #include "sim/gateway.hpp"
+#include "sim/http_server.hpp"
 #include "sim/matching_core.hpp"
 #include "sim/pipeline.hpp"
 #include "sim/runtime.hpp"
 #include "sim/wal.hpp"
-#include "httplib.h"
 #include "toml.hpp"
+
+#include <asio/executor_work_guard.hpp>
+#include <asio/io_context.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +27,7 @@
 #include <memory>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -110,8 +115,8 @@ namespace
         bool gateway_enabled{};
         std::string gateway_protocol;
         std::unique_ptr<sim::Gateway> gateway;
-        httplib::Server http_server;
-        std::atomic_bool http_finished{};
+        /// 事件循环 HTTP 服务器（单线程多连接，见 sim/http_server.hpp）
+        std::unique_ptr<sim::http::Server> http_server;
     };
 
     /// 单笔命令的在途登记：用于拒绝重复订单号与重复撤单，析构时自动解除登记
@@ -966,6 +971,10 @@ namespace
         const auto &logging = require_table(root, "logging", "logging");
         validate_string_field(logging, "level", "logging.level");
 
+        // 事件循环线程数（可选）：HTTP 接入层固定只占这么多个核，与连接数无关
+        const auto &server = require_table(root, "server", "server");
+        validate_integer_field(server, "io_threads", "server.io_threads", 1, 16);
+
         for (const auto *exchange_name : {"sse", "szse"})
         {
             const std::string exchange(exchange_name);
@@ -1077,7 +1086,55 @@ namespace
         return std::nullopt;
     }
 
-    HttpResult handle_request(Market &market, const httplib::Request &request)
+    /// 需要进撮合核心的那部分工作：路由阶段只登记，不在事件循环线程上等结果
+    struct CoreTask
+    {
+        enum class Kind
+        {
+            none,
+            place,
+            cancel,
+        } kind{Kind::none};
+        sim::OrderCommand command;
+    };
+
+    /// 异步阶段：把 core 的结果拼成应答
+    std::string place_response_json(const sim::ExecutionReport &report)
+    {
+        std::ostringstream json;
+        json << "{\"order_id\":" << report.order_id
+             << ",\"result_code\":\"" << result_code_name(report.result_code)
+             << "\",\"accepted\":" << (report.accepted ? "true" : "false")
+             << ",\"leaves_qty\":" << report.leaves_qty << ",\"trades\":"
+             << trade_fills_json(report.trades) << '}';
+        return json.str();
+    }
+
+    std::string cancel_response_json(Market &market, const sim::CancelReport &report)
+    {
+        std::lock_guard lock(market.mutex);
+        const auto record = market.registry.find(report.order_id);
+        std::ostringstream json;
+        json << "{\"order_id\":" << report.order_id
+             << ",\"result_code\":\"" << result_code_name(report.result_code)
+             << "\",\"accepted\":" << (report.accepted ? "true" : "false")
+             << ",\"status\":";
+        if (record != market.registry.end())
+            json << '"' << order_status_name(record->second) << '"';
+        else
+            json << "null";
+        json << ",\"leaves_qty\":";
+        if (record != market.registry.end())
+            json << record->second.leaves_qty;
+        else
+            json << "null";
+        json << '}';
+        return json.str();
+    }
+
+    /// 同步路由：解析、校验、只读查询。需要撮合的两条路径把命令写进 core 后返回
+    /// status=0，由调用方在协程里 co_await 之后再拼应答——事件循环线程绝不等撮合。
+    HttpResult route_request(Market &market, const sim::http::Request &request, CoreTask &core)
     {
         const auto &target = request.target;
         auto method = std::string_view(request.method);
@@ -1091,7 +1148,8 @@ namespace
         std::unordered_map<std::string, JsonField> fields;
         const bool has_body_fields = method == "POST" && (path == "/place" || path == "/cancel");
         JsonObjectReader json_reader(body);
-        if (has_body_fields && !has_json_content_type(request.get_header_value("Content-Type")))
+        if (has_body_fields &&
+            !has_json_content_type(std::string(request.header("content-type"))))
             return error_response(415, "unsupported_media_type");
         if (has_body_fields && !json_reader.parse(fields))
             return {400, "{\"error\":\"invalid_json\",\"detail\":\"" +
@@ -1161,15 +1219,9 @@ namespace
 
             command.reserve_price = requested_reserve.value_or(command.price);
 
-            const auto report = submit_order(market, command);
-            if (market.gateway) market.gateway->notify_external_execution(report);
-            std::ostringstream json;
-            json << "{\"order_id\":" << report.order_id
-                 << ",\"result_code\":\"" << result_code_name(report.result_code)
-                 << "\",\"accepted\":" << (report.accepted ? "true" : "false")
-                 << ",\"leaves_qty\":" << report.leaves_qty << ",\"trades\":"
-                 << trade_fills_json(report.trades) << '}';
-            return {200, json.str()};
+            core.kind = CoreTask::Kind::place;
+            core.command = command;
+            return {0, {}};
         }
 
         if (method == "POST" && path == "/cancel")
@@ -1187,26 +1239,11 @@ namespace
                 if (record == market.registry.end()) return error_response(404, "order_not_found");
                 cancel_symbol = record->second.command.symbol;
             }
-            const PendingCommand pending(market, market.pending_cancels, *order_id, false);
-            const auto report = market.pipeline->submit_cancel(*uid, *order_id, cancel_symbol);
-            std::lock_guard lock(market.mutex);
-            const auto record = market.registry.find(*order_id);
-            std::ostringstream json;
-            json << "{\"order_id\":" << report.order_id
-                 << ",\"result_code\":\"" << result_code_name(report.result_code)
-                 << "\",\"accepted\":" << (report.accepted ? "true" : "false")
-                 << ",\"status\":";
-            if (record != market.registry.end())
-                json << '"' << order_status_name(record->second) << '"';
-            else
-                json << "null";
-            json << ",\"leaves_qty\":";
-            if (record != market.registry.end())
-                json << record->second.leaves_qty;
-            else
-                json << "null";
-            json << '}';
-            return {200, json.str()};
+            core.kind = CoreTask::Kind::cancel;
+            core.command.uid = *uid;
+            core.command.order_id = *order_id;
+            core.command.symbol = cancel_symbol;
+            return {0, {}};
         }
 
         if (method == "GET" && path.rfind("/orders/", 0) == 0)
@@ -1343,95 +1380,93 @@ namespace
         return error_response(404, "not_found");
     }
 
-    void serve_market(Market &market)
+    /// 把路由结果（同步部分）与撮合结果（异步部分）合成一个 HTTP 应答。
+    /// 这里是协程：/place 与 /cancel 会在 co_await 处挂起，把 io 线程让给别的连接。
+    asio::awaitable<HttpResult> handle_request(Market &market, const sim::http::Request &request)
     {
-        auto &server = market.http_server;
-        // 请求体上限 2 MiB；读写超时与 keep-alive 上限沿用 cpp-httplib 的默认值（5 秒 / 100 次）
-        server.set_payload_max_length(2 * 1024 * 1024);
-        server.set_read_timeout(std::chrono::seconds(5));
-        server.set_write_timeout(std::chrono::seconds(5));
-        server.set_keep_alive_max_count(100);
-        server.set_keep_alive_timeout(5);
-        auto dispatch = [&market](const httplib::Request &request, httplib::Response &response)
+        CoreTask task;
+        const auto routed = route_request(market, request, task);
+        if (routed.first != 0) co_return routed; // status=0 表示"要进撮合"
+        try
         {
-            const auto started = std::chrono::steady_clock::now();
-            const auto [status, body] = handle_request(market, request);
-            response.status = status;
-            response.set_content(body, "application/json");
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now() - started)
-                                     .count();
-            const auto log = "http " + request.method + " " + request.target +
-                             " status=" + std::to_string(status) +
-                             " elapsed_ms=" + std::to_string(elapsed);
-            sim::log_message("info", log.c_str(), "sim.http", {"method", "path", "status", "elapsed_ms"});
-        };
-        server.Get(R"(/.*)", dispatch);
-        server.Post(R"(/.*)", dispatch);
-        server.Put(R"(/.*)", dispatch);
-        server.Patch(R"(/.*)", dispatch);
-        server.Delete(R"(/.*)", dispatch);
-        server.Options(R"(/.*)", dispatch);
-        server.set_exception_handler([](const httplib::Request &, httplib::Response &response,
-                                        std::exception_ptr exception)
-                                     {
-            if (!exception)
+            if (task.kind == CoreTask::Kind::place)
             {
-                response.status = 500;
-                response.set_content("{\"error\":\"internal_error\"}", "application/json");
-                return;
+                const PendingCommand pending(market, market.pending_order_ids, task.command.order_id,
+                                             true);
+                const auto report = co_await sim::await_order(*market.pipeline, task.command);
+                if (market.gateway) market.gateway->notify_external_execution(report);
+                co_return HttpResult{200, place_response_json(report)};
             }
-            try
-            {
-                std::rethrow_exception(exception);
-            }
-            catch (const sim::CoreTimeout &)
-            {
-                response.status = 504;
-                response.set_content("{\"error\":\"core_timeout\"}", "application/json");
-            }
-            catch (const sim::CoreUnavailable &)
-            {
-                response.status = 503;
-                response.set_content("{\"error\":\"core_unavailable\"}", "application/json");
-            }
-            catch (const sim::DuplicateOrderId &)
-            {
-                response.status = 409;
-                response.set_content("{\"error\":\"duplicate_order_id\"}", "application/json");
-            }
-            catch (const sim::CancelInFlight &)
-            {
-                response.status = 409;
-                response.set_content("{\"error\":\"cancel_in_flight\"}", "application/json");
-            }
-            catch (const std::exception &error)
-            {
-                response.status = 500;
-                response.set_content("{\"error\":\"internal_error\",\"detail\":\"" +
-                                         json_escape(error.what()) + "\"}",
-                                     "application/json");
-            }
-            catch (...)
-            {
-                response.status = 500;
-                response.set_content("{\"error\":\"internal_error\"}", "application/json");
-            } });
-        if (market.port == 0)
-        {
-            const int assigned_port = server.bind_to_any_port("127.0.0.1");
-            if (assigned_port <= 0) throw std::runtime_error("绑定 HTTP 动态端口失败");
-            market.port = static_cast<std::uint16_t>(assigned_port);
+            const PendingCommand pending(market, market.pending_cancels, task.command.order_id,
+                                         false);
+            const auto report = co_await sim::await_cancel(*market.pipeline, task.command.uid,
+                                                           task.command.order_id,
+                                                           task.command.symbol);
+            co_return HttpResult{200, cancel_response_json(market, report)};
         }
-        else if (!server.bind_to_port("127.0.0.1", market.port))
+        catch (const sim::CoreTimeout &)
         {
-            throw std::runtime_error("绑定 HTTP 端口失败: " + std::to_string(market.port));
+            co_return error_response(504, "core_timeout");
         }
+        catch (const sim::CoreUnavailable &)
+        {
+            co_return error_response(503, "core_unavailable");
+        }
+        catch (const sim::DuplicateOrderId &)
+        {
+            co_return error_response(409, "duplicate_order_id");
+        }
+        catch (const sim::CancelInFlight &)
+        {
+            co_return error_response(409, "cancel_in_flight");
+        }
+        catch (const std::exception &error)
+        {
+            co_return HttpResult{500, "{\"error\":\"internal_error\",\"detail\":\"" +
+                                          json_escape(error.what()) + "\"}"};
+        }
+        catch (...)
+        {
+            co_return error_response(500, "internal_error");
+        }
+    }
+
+    /// 在事件循环上注册一个市场的 HTTP 服务。
+    /// 线程数与连接数无关：所有会话协程共享 io 线程，等待撮合结果时挂起即可。
+    void serve_market(Market &market, asio::io_context &io)
+    {
+        sim::http::ServerSettings settings;
+        // 请求体上限 2 MiB；空闲超时与 keep-alive 上限沿用原 httplib 口径（5 秒 / 100 次）
+        settings.max_body_bytes = 2 * 1024 * 1024;
+        settings.idle_timeout = std::chrono::seconds(5);
+        settings.max_requests_per_connection = 100;
+        market.http_server = std::make_unique<sim::http::Server>(
+            io,
+            [&market](const sim::http::Request &request) -> asio::awaitable<sim::http::Response>
+            {
+                const auto started = std::chrono::steady_clock::now();
+                const auto [status, body] = co_await handle_request(market, request);
+                sim::http::Response response;
+                response.status = status;
+                response.body = body;
+                response.content_type = "application/json";
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - started)
+                                         .count();
+                const auto log = "http " + request.method + " " + request.target +
+                                 " status=" + std::to_string(status) +
+                                 " elapsed_ms=" + std::to_string(elapsed);
+                sim::log_message("info", log.c_str(), "sim.http",
+                                 {"method", "path", "status", "elapsed_ms"});
+                co_return response;
+            },
+            settings);
+        // port=0 时由系统分配动态端口（测试脚本用这个口）
+        market.port = market.http_server->listen("127.0.0.1", market.port);
         sim::log_message("info", (market.name + " HTTP listening on 127.0.0.1:" +
                                   std::to_string(market.port))
                                      .c_str(),
                          "sim.http");
-        if (!server.listen_after_bind()) throw std::runtime_error("HTTP 服务异常退出");
     }
 
     std::uint16_t parse_port(const std::unordered_map<std::string, std::string> &config,
@@ -1452,6 +1487,19 @@ namespace
         const auto value = config_value(config, key);
         if (value.empty()) return std::nullopt;
         return parse_port(config, key, 0);
+    }
+
+    /// 正整数配置项（例如事件循环线程数）
+    std::size_t parse_count(const std::unordered_map<std::string, std::string> &config,
+                            const std::string &key, std::size_t fallback)
+    {
+        const auto value = config_value(config, key);
+        if (value.empty()) return fallback;
+        std::size_t count{};
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), count);
+        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || count == 0)
+            throw std::runtime_error("配置项非法: " + key);
+        return count;
     }
 
     void initialize_market(Market &market, const std::unordered_map<std::string, std::string> &config)
@@ -1585,6 +1633,16 @@ int main(int argc, char **argv)
         sim::install_shutdown_handlers();
         sim::log_message("info", "配置加载完成", "sim.main");
 
+        std::atomic_bool http_failed{};
+        // ── 接入层：单线程事件循环 ────────────────────────────────────
+        // HTTP 只占 1~2 个核，剩下的核全留给撮合：连接数只增加内存占用，
+        // 不再增加线程。io_context 声明在 markets 之前，保证销毁顺序是
+        // "服务器 → 市场 → io_context"，会话协程不会引用到已析构的 io_context。
+        const auto io_thread_count =
+            std::clamp<std::size_t>(parse_count(config, "server.io_threads", 1), 1, 16);
+        auto http_io = std::make_unique<asio::io_context>(static_cast<int>(io_thread_count));
+        auto http_work = asio::make_work_guard(*http_io);
+
         std::vector<std::unique_ptr<Market>> markets;
         for (const auto &name : {std::string("sse"), std::string("szse")})
         {
@@ -1646,28 +1704,25 @@ int main(int argc, char **argv)
             markets.push_back(std::move(market));
         }
 
-        std::atomic_bool http_failed{};
-        std::vector<std::jthread> servers;
+        std::vector<std::jthread> gateways;
         for (auto &market : markets)
         {
             auto *market_ptr = market.get();
-            servers.emplace_back([market_ptr, &http_failed]
-                                 {
-                try
-                {
-                    serve_market(*market_ptr);
-                }
-                catch (const std::exception &error)
-                {
-                    std::cerr << error.what() << '\n';
-                    http_failed.store(true, std::memory_order_release);
-                    sim::request_shutdown();
-                }
-                market_ptr->http_finished.store(true, std::memory_order_release); });
+            try
+            {
+                serve_market(*market_ptr, *http_io);
+            }
+            catch (const std::exception &error)
+            {
+                std::cerr << error.what() << '\n';
+                http_failed.store(true, std::memory_order_release);
+                sim::request_shutdown();
+                continue;
+            }
             if (market->gateway)
             {
-                servers.emplace_back([market_ptr]
-                                     {
+                gateways.emplace_back([market_ptr]
+                                      {
                     try
                     {
                         market_ptr->gateway->run();
@@ -1682,20 +1737,29 @@ int main(int argc, char **argv)
             }
         }
 
+        // io 线程数量固定为 io_thread_count：连接再多也不会多出线程
+        std::vector<std::jthread> io_threads;
+        for (std::size_t index = 0; index < io_thread_count; ++index)
+            io_threads.emplace_back([&http_io] { http_io->run(); });
+
         sim::log_message("info", "就绪，等待订单（Ctrl-C 停止）", "sim.main");
         while (!sim::shutdown_requested())
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         sim::log_message("info", "收到停止信号，停止接入并排空撮合队列", "sim.main");
 
+        // 停机顺序是有讲究的（协程生命周期依赖它）：
+        //   1) 关监听、断开在连会话（在 io 线程内执行）；
+        //   2) 停事件循环、回收 io 线程；
+        //   3) 再拆流水线——结果线程 join 之后不可能再有结果投递回 io_context；
+        //   4) 最后才轮到 io_context / 服务器析构。
         for (const auto &market : markets)
-        {
-            while (!market->http_finished.load(std::memory_order_acquire) &&
-                   !market->http_server.is_running())
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (market->http_server.is_running()) market->http_server.stop();
-        }
-        servers.clear();
+            if (market->http_server) market->http_server->stop();
+        http_work.reset();
+        http_io->stop();
+        io_threads.clear();
+        gateways.clear();
         for (auto &market : markets) market->pipeline.reset();
+        for (auto &market : markets) market->http_server.reset();
         sim::log_message("info", "已退出", "sim.main");
         if (http_failed.load(std::memory_order_acquire)) return 1;
     }

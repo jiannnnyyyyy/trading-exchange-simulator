@@ -4,6 +4,9 @@
 [logging]
 level = "info"   # 可被环境变量 RUST_LOG 覆盖
 
+[server]           # HTTP 接入层：单线程事件循环，线程数与并发连接数无关
+io_threads = 1     # 1~2 即可（默认 1）；其余核留给撮合
+
 [sse]
 enabled = true
 server_port = 8080       # HTTP 下单接口（POST /place）

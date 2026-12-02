@@ -254,12 +254,19 @@ inline SlotState slot_state_of(std::uint64_t word) noexcept {
 
 /// 结果槽：替代 promise/future 的池化槽位。
 /// 池化分配 + 状态自旋，因此提交路径没有 malloc、没有引用计数、也没有 futex。
+///
+/// 同步提交靠 `word` 上的状态位自旋；异步提交把回调挂在 `completion` 上，
+/// 由结果线程写成结果（或判定超时）时取走调用——两条路径共用同一个槽池。
 struct ResultSlot {
     std::atomic<std::uint64_t> word{pack_slot(0, SlotState::idle)};
     std::chrono::steady_clock::time_point deadline{};
     std::exception_ptr error{};
     ExecutionReport execution{};
     CancelReport cancellation{};
+    /// 异步等待者；非空表示这笔是异步提交
+    CommandPipeline::AsyncCompletion completion{};
+    /// 槽位在池中的下标（构造后不再改变），归还时无需再查表
+    std::size_t self_index{0};
 };
 
 // ─────────────────────────────────────────────────────────────────────
@@ -430,7 +437,10 @@ public:
           ring_(ring_size_), slots_(slot_capacity_), free_slots_(slot_capacity_),
           results_(result_capacity_) {
         // 结果槽池满载初始化：此后提交路径不再分配内存
-        for (std::size_t index = 0; index < slot_capacity_; ++index) free_slots_.try_push(index);
+        for (std::size_t index = 0; index < slot_capacity_; ++index) {
+            slots_[index].self_index = index;
+            free_slots_.try_push(index);
+        }
 
         if (settings_.producer_type == ProducerType::multi) {
             multi_publisher_barrier_ = std::make_unique<MultiProducerBarrier>(ring_size_);
@@ -493,6 +503,19 @@ public:
         return await_cancel(lease);
     }
 
+    void submit_order_async(const OrderCommand &command, AsyncCompletion completion) {
+        submit_async(command, false, std::move(completion));
+    }
+
+    void submit_cancel_async(UserId uid, OrderId order_id, SymbolId symbol,
+                             AsyncCompletion completion) {
+        OrderCommand command;
+        command.uid = uid;
+        command.order_id = order_id;
+        command.symbol = symbol;
+        submit_async(command, true, std::move(completion));
+    }
+
     const PipelineSettings &settings() const {
         return settings_;
     }
@@ -535,6 +558,49 @@ private:
         std::uint64_t ticket{0};
     };
 
+    /// 异步在途的到期登记：结果线程按提交顺序（截止时刻单调不减）从队头收割。
+    /// 结果先到的项不需要撤销——收割时靠"槽位代号 + 状态"比对自然跳过。
+    struct AsyncDeadline {
+        std::chrono::steady_clock::time_point deadline{};
+        std::size_t index{0};
+        std::uint64_t ticket{0};
+    };
+
+    // ── 异步提交与结果转交 ───────────────────────────────────────────
+
+    /// 异步提交：抢槽 → 挂回调 → 发布 → 登记到期时刻，然后立刻返回。
+    /// 谁来了结由流水线决定：结果线程写结果、到期判超时、或发布失败当场回填。
+    void submit_async(const OrderCommand &command, bool is_cancel, AsyncCompletion completion) {
+        const auto lease = acquire_slot();
+        lease.slot->completion = std::move(completion);
+        try {
+            publish(lease, command, is_cancel);
+        } catch (...) {
+            // 停机 / 发布失败：命令没有进入撮合，异常当场回填给提交方
+            auto stored = std::move(lease.slot->completion);
+            release_slot(lease);
+            if (stored) stored(CoreReply{std::nullopt, std::nullopt, std::current_exception()});
+            return;
+        }
+        async_pending_.value.fetch_add(1, std::memory_order_release);
+        {
+            std::lock_guard guard(pending_mutex_);
+            async_deadlines_.push_back(AsyncDeadline{lease.slot->deadline, lease.index, lease.ticket});
+        }
+        result_waiter_.wake_all();
+    }
+
+    /// 结束一笔异步请求：先摘回调、再还槽位、最后调用。
+    /// 回调可能在撮合线程或结果线程上执行；槽位在回调之前归还，但回调对象已先行
+    /// 移走，因此不会与下一个占用该槽位的请求竞争。
+    void finish_async(ResultSlot &slot, std::uint64_t ticket, CoreReply reply) {
+        auto completion = std::move(slot.completion);
+        slot.completion = AsyncCompletion{};
+        release_slot_at(slot, ticket);
+        async_pending_.value.fetch_sub(1, std::memory_order_release);
+        if (completion) completion(std::move(reply));
+    }
+
     // ── 结果槽生命周期 ───────────────────────────────────────────────
 
     SlotLease acquire_slot() {
@@ -556,14 +622,21 @@ private:
         const auto ticket = ticket_counter_.value.fetch_add(1, std::memory_order_relaxed) + 1;
         slot.error = nullptr;
         slot.cancellation = CancelReport{};
+        slot.completion = AsyncCompletion{};
         slot.deadline = std::chrono::steady_clock::now() + settings_.execute_timeout;
         slot.word.store(pack_slot(ticket, SlotState::in_flight), std::memory_order_release);
         return SlotLease{index, &slot, ticket};
     }
 
     void release_slot(const SlotLease &lease) {
-        lease.slot->word.store(pack_slot(lease.ticket, SlotState::idle), std::memory_order_release);
-        auto index = lease.index;
+        lease.slot->completion = AsyncCompletion{};
+        release_slot_at(*lease.slot, lease.ticket);
+    }
+
+    /// 只归还槽位（回调对象的生命周期由调用方掌握）。槽位自带池内下标，无需 lease。
+    void release_slot_at(ResultSlot &slot, std::uint64_t ticket) {
+        slot.word.store(pack_slot(ticket, SlotState::idle), std::memory_order_release);
+        auto index = slot.self_index;
         free_slots_.try_push(index);
         slot_waiter_.wake_all();
     }
@@ -939,8 +1012,22 @@ private:
         } else {
             slot.execution = std::move(entry.execution);
         }
-        slot.word.store(pack_slot(entry.ticket, SlotState::done), std::memory_order_release);
-        slot_waiter_.wake_all();
+        if (!slot.completion) {
+            // 同步等待者：置位后由提交方自旋 / 停靠取走
+            slot.word.store(pack_slot(entry.ticket, SlotState::done), std::memory_order_release);
+            slot_waiter_.wake_all();
+            return;
+        }
+        // 异步等待者：结果就地转交，槽位立即归还，没有任何人在自旋
+        CoreReply reply;
+        if (entry.error) {
+            reply.error = entry.error;
+        } else if (entry.is_cancel) {
+            reply.cancellation = std::move(slot.cancellation);
+        } else {
+            reply.execution = std::move(slot.execution);
+        }
+        finish_async(slot, entry.ticket, std::move(reply));
     }
 
     /// 结果通道溢出：记一条告警，等提交方自己超时，同时回调 dropped 钩子
@@ -948,7 +1035,7 @@ private:
         const auto order_id = entry.order.order_id;
         const auto deadline = entry.slot->deadline;
         {
-            std::lock_guard guard(dropped_mutex_);
+            std::lock_guard guard(pending_mutex_);
             dropped_.push_back(DroppedEntry{std::move(entry.order), entry.slot, entry.ticket,
                                             entry.is_cancel, deadline});
         }
@@ -969,6 +1056,7 @@ private:
                 progressed = true;
             }
             if (process_expired_dropped()) progressed = true;
+            if (process_expired_async()) progressed = true;
             if (progressed) {
                 spins = kSpinBeforePark;
                 continue;
@@ -1009,7 +1097,7 @@ private:
         if (dropped_count_.value.load(std::memory_order_acquire) == 0) return false;
         std::vector<DroppedEntry> expired;
         {
-            std::lock_guard guard(dropped_mutex_);
+            std::lock_guard guard(pending_mutex_);
             const auto now = std::chrono::steady_clock::now();
             while (!dropped_.empty() && now >= dropped_.front().deadline) {
                 expired.push_back(std::move(dropped_.front()));
@@ -1024,8 +1112,44 @@ private:
             if (entry.slot->word.compare_exchange_strong(
                     expected, pack_slot(entry.ticket, SlotState::dropped), std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
-                slot_waiter_.wake_all();
+                if (entry.slot->completion) {
+                    CoreReply reply;
+                    reply.error = std::make_exception_ptr(CoreTimeout{});
+                    finish_async(*entry.slot, entry.ticket, std::move(reply));
+                } else {
+                    slot_waiter_.wake_all();
+                }
             }
+        }
+        return true;
+    }
+
+    /// 收割到期的异步登记：判超时、还槽位、回调 CoreTimeout。
+    /// 结果线程停靠上限是 1ms，因此这里不需要额外的定时线程。
+    bool process_expired_async() {
+        if (async_pending_.value.load(std::memory_order_acquire) == 0) return false;
+        std::deque<AsyncDeadline> due;
+        {
+            std::lock_guard guard(pending_mutex_);
+            const auto now = std::chrono::steady_clock::now();
+            while (!async_deadlines_.empty() && async_deadlines_.front().deadline <= now) {
+                due.push_back(async_deadlines_.front());
+                async_deadlines_.pop_front();
+            }
+        }
+        if (due.empty()) return false;
+        for (const auto &entry : due) {
+            auto &slot = slots_[entry.index];
+            auto expected = pack_slot(entry.ticket, SlotState::in_flight);
+            if (!slot.word.compare_exchange_strong(expected,
+                                                   pack_slot(entry.ticket, SlotState::abandoned),
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+                continue; // 结果先到（或槽位已复用）：这笔已经了结，不重复回调
+            }
+            CoreReply reply;
+            reply.error = std::make_exception_ptr(CoreTimeout{});
+            finish_async(slot, entry.ticket, std::move(reply));
         }
         return true;
     }
@@ -1064,7 +1188,12 @@ private:
     BoundedQueue<std::size_t> free_slots_;
     SpscRing<ResultEntry> results_;
     std::deque<DroppedEntry> dropped_;
-    std::mutex dropped_mutex_;
+    /// 异步在途的到期登记（提交侧 push，结果线程 pop）
+    std::deque<AsyncDeadline> async_deadlines_;
+    /// 保护 dropped_ 与 async_deadlines_
+    std::mutex pending_mutex_;
+    /// 异步在途计数：为 0 时结果线程直接跳过到期扫描
+    CachePadded<std::atomic<std::uint64_t>> async_pending_{0};
 
     std::deque<PendingCommand> channel_;
     std::mutex channel_mutex_;
@@ -1105,6 +1234,15 @@ ExecutionReport CommandPipeline::submit_order(const OrderCommand &command) {
 
 CancelReport CommandPipeline::submit_cancel(UserId uid, OrderId order_id, SymbolId symbol) {
     return impl_->submit_cancel(uid, order_id, symbol);
+}
+
+void CommandPipeline::submit_order_async(const OrderCommand &command, AsyncCompletion completion) {
+    impl_->submit_order_async(command, std::move(completion));
+}
+
+void CommandPipeline::submit_cancel_async(UserId uid, OrderId order_id, SymbolId symbol,
+                                          AsyncCompletion completion) {
+    impl_->submit_cancel_async(uid, order_id, symbol, std::move(completion));
 }
 
 const PipelineSettings &CommandPipeline::settings() const {

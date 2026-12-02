@@ -73,6 +73,10 @@ try {
     python (Join-Path $projectRoot 'tests/http_contract.py') $exePath
     if ($LASTEXITCODE -ne 0) { throw 'HTTP contract / WAL recovery test failed' }
 
+    # 事件循环接入层：并发连接数与线程数解耦（256 条连接 + 高并发下的健康探针延迟）
+    python (Join-Path $projectRoot 'tests/http_concurrency.py') $exePath
+    if ($LASTEXITCODE -ne 0) { throw 'HTTP concurrency / event-loop test failed' }
+
     $invalidTomlPath = Join-Path $tempRoot 'invalid-config.toml'
     Set-Content -LiteralPath $invalidTomlPath -Value "[sse`nenabled = true`n[sse.matcher`n" -Encoding UTF8
     & $exePath --config $invalidTomlPath *> (Join-Path $tempRoot 'invalid-config.log')
@@ -83,11 +87,8 @@ try {
     & $exePath --config $wrongConfigTypePath *> (Join-Path $tempRoot 'wrong-config-type.log')
     if ($LASTEXITCODE -eq 0) { throw 'TOML field with the wrong type was accepted' }
 
-    # gt-auto 是第三方测试客户端，仓库只随包附带预编译二进制（说明见 tools/gt-auto/README.md）
+    & (Join-Path $projectRoot 'tools/build-gt-auto.ps1')
     $gtAutoExe = Join-Path $projectRoot 'tools/gt-auto/bin/gt-auto.exe'
-    if (-not (Test-Path -LiteralPath $gtAutoExe)) {
-        throw "缺少 $gtAutoExe。请从 https://github.com/xinchentechnote/gt-auto 构建（go build ./cmd/gt-auto）后放到该路径，或把 gt-auto 加入 PATH。"
-    }
 
     $process = Start-Process -FilePath $exePath -ArgumentList @('--config', $configPath) `
         -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru `

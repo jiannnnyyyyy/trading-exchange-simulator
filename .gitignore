@@ -1,19 +1,22 @@
-# 构建产物
+# ── 构建产物 ──────────────────────────────────────────────
 /build
 /build-manual
 /target
 .idea
+.benchtmp
 
-# 运行期状态（WAL / 审计流水 / PID / 基准输出）
+# ── 运行期状态（WAL / 审计流水 / PID / 基准输出）──────────
 data/**/*.log
 data/**/*.wal
 data/**/*.jsonl
 *.pid
 gt-auto-report.json
-.benchtmp
 
-# 工具链与归档（git 仓库不含第三方二进制与工具链，gt-auto.exe 仅本地随包附带）
+# ── 工具链与归档 ──────────────────────────────────────────
+# git 仓库不含第三方二进制与工具链；gt-auto.exe 仅本地随包附带，
+# 按 package.json/readme 自行构建（见 tools/gt-auto/readme.md）。
 tools/*.zip
+tools/go-windows-amd64.zip
 tools/gt-auto-extract
 tools/gt-auto/bin
 tools/go
